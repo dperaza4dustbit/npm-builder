@@ -268,7 +268,7 @@ while IFS= read -r pkg; do
 
         safe_pkg="${pkg//\//__}"
         base_name="$(basename "${tgz}" .tgz)"
-        out="${CDX_ROOT}/${safe_pkg}__${base_name}.cdx.json"
+        out="${CDX_ROOT}/${safe_pkg}__${base_name}.bom.json"
         CDX_NAME="${packed_name}" \
         CDX_VERSION="${packed_version}" \
         CDX_UPSTREAM_VERSION="${upstream_version}" \
