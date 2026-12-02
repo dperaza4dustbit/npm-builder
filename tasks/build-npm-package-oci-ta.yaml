@@ -269,7 +269,7 @@ spec:
 
         CDX_ROOT="${CDX_ROOT:-${WORKDIR_ROOT}/cdx}"
         shopt -s nullglob
-        cdx_files=("${CDX_ROOT}"/*.cdx.json)
+        cdx_files=("${CDX_ROOT}"/*.bom.json)
         if [[ ${#cdx_files[@]} -eq 0 ]]; then
           echo "No CycloneDX SBOM to attach under ${CDX_ROOT}" >&2
           exit 1

@@ -69,7 +69,7 @@ jq -n --arg url "https://invalid.example/does-not-exist.git" '{
 make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3"
 printf '%s\n' "packages/left-pad/1.2.3" > "${work}/built.txt"
 if run_case "${work}"; then
-    doc="$(find "${work}/cdx" -name '*.cdx.json' | head -1)"
+    doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
     comp="$(jq -c '.metadata.component' "${doc}")"
     name="$(jq -r '.metadata.component.name' "${doc}")"
     version="$(jq -r '.metadata.component.version' "${doc}")"
@@ -163,7 +163,7 @@ make_tarball "${work}/artifact/left-pad-1.2.4-rhlw.1.tgz" left-pad "1.2.4-rhlw.1
     "pkg:npm/left-pad@1.2.4-rhlw.1"
 printf '%s\n' "packages/left-pad/1.2.4-rhlw.1" > "${work}/built.txt"
 if run_case "${work}"; then
-    doc="$(find "${work}/cdx" -name '*.cdx.json')"
+    doc="$(find "${work}/cdx" -name '*.bom.json')"
     ids="$(jq -r '.metadata.component.pedigree.patches[].resolves[0].id' "${doc}" | LC_ALL=C sort | paste -sd, -)"
     diff="$(jq -r '.metadata.component.pedigree.patches[0].diff.url' "${doc}")"
     ancestor="$(jq -r '.metadata.component.pedigree.ancestors[0].version' "${doc}")"
@@ -219,7 +219,7 @@ make_tarball "${work}/artifact/left-pad.tgz" left-pad "1.2.4-rhlw.1.n.1" \
     "pkg:npm/left-pad@1.2.4-rhlw.1.n.1"
 printf '%s\n' "packages/left-pad/1.2.4-rhlw.1.n.1" > "${work}/built.txt"
 if run_case "${work}"; then
-    doc="$(find "${work}/cdx" -name '*.cdx.json')"
+    doc="$(find "${work}/cdx" -name '*.bom.json')"
     patches="$(jq -c '.metadata.component.pedigree.patches' "${doc}")"
     notes="$(jq -r '.metadata.component.pedigree.notes' "${doc}")"
     [[ "${patches}" == "[]" ]] || die "novel LW patches ${patches}"
@@ -238,7 +238,7 @@ jq -n '{name:"@scope/pkg",version:"1.0.0",stream:"validated",upstream:{version:"
 make_tarball "${work}/artifact/pkg.tgz" "@scope/pkg" "1.0.0" "pkg:npm/%40scope/pkg@1.0.0"
 printf '%s\n' "packages/@scope/pkg/1.0.0" > "${work}/built.txt"
 if run_case "${work}"; then
-    purl="$(jq -r '.metadata.component.purl' "${work}/cdx/"*.cdx.json)"
+    purl="$(jq -r '.metadata.component.purl' "${work}/cdx/"*.bom.json)"
     [[ "${purl}" == "pkg:npm/%40scope/pkg@1.0.0?repository_url=https%3A%2F%2Fexample.test%2Fnpm%2Fvalidated" ]] \
         || die "scoped purl ${purl}"
     pass "scoped package purl matches SPDX base"

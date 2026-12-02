@@ -134,7 +134,7 @@ def build_document():
     timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
+        "specVersion": "1.7",
         "serialNumber": "urn:uuid:{0}".format(uuid.uuid4()),
         "version": 1,
         "metadata": {
