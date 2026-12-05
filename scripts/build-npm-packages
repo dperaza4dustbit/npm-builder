@@ -50,6 +50,24 @@ if [[ $# -lt 1 ]]; then
     exit 1
 fi
 
+# SCRATCH rewrites manifests under SOURCE_ROOT. After Trusted Artifact extract the
+# tree is often root-owned; the task's fix-source-permissions step (runAsUser 0)
+# must have made it writable for builder (uid 1001). Fail closed with a clear
+# message when an override is set but the files are still not writable.
+if [[ -n "${LIGHTWELL_SCRATCH_PUBLISH_VERSION:-}" ]]; then
+    for pkg in "$@"; do
+        pkg="${pkg#/}"
+        manifest="${SOURCE_ROOT}/${pkg}/manifest.json"
+        if [[ -f "${manifest}" && ! -w "${manifest}" ]]; then
+            echo "[build-npm-packages] ERROR: ${manifest} is not writable by $(id -u)" >&2
+            echo "[build-npm-packages] ERROR: SCRATCH publish-version rewrite needs a writable SOURCE_ROOT" >&2
+            echo "[build-npm-packages] ERROR: ensure fix-source-permissions (runAsUser 0) ran after use-trusted-artifact" >&2
+            ls -la "${manifest}" >&2 || true
+            exit 1
+        fi
+    done
+fi
+
 apply-publish-version-override "$@"
 
 for pkg in "$@"; do
