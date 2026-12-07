@@ -281,9 +281,16 @@ spec:
         echo -n "$RESULTING_DIGEST" | tee "$(results.IMAGE_DIGEST.path)"
         echo -n "${IMAGE}@${RESULTING_DIGEST}" | tee "$(results.IMAGE_REF.path)"
 
+        # oras rejects absolute file paths on attach (same rule as push).
+        # Match package push / slan-cuan: cwd = parent, pass bare filenames.
         CDX_ROOT="${CDX_ROOT:-${WORKDIR_ROOT}/cdx}"
+        if [[ ! -d "${CDX_ROOT}" ]]; then
+          echo "No CycloneDX SBOM directory ${CDX_ROOT}" >&2
+          exit 1
+        fi
+        cd "${CDX_ROOT}"
         shopt -s nullglob
-        cdx_files=("${CDX_ROOT}"/*.bom.json)
+        cdx_files=(*.bom.json)
         if [[ ${#cdx_files[@]} -eq 0 ]]; then
           echo "No CycloneDX SBOM to attach under ${CDX_ROOT}" >&2
           exit 1
@@ -291,7 +298,7 @@ spec:
         CDX_EXPIRE=()
         [ -n "$IMAGE_EXPIRES_AFTER" ] && CDX_EXPIRE=("--annotation" "quay.expires-after=${IMAGE_EXPIRES_AFTER}")
         for cdx in "${cdx_files[@]}"; do
-          echo "Attaching CycloneDX SBOM ${cdx} to ${IMAGE}@${RESULTING_DIGEST}"
+          echo "Attaching CycloneDX SBOM ${CDX_ROOT}/${cdx} to ${IMAGE}@${RESULTING_DIGEST}"
           if ! retry oras attach \
             --registry-config "${AUTHFILE}" \
             "${CDX_EXPIRE[@]}" \
