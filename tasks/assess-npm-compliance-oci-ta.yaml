@@ -17,7 +17,8 @@ spec:
     output → verify embedded SPDX SBOM → assess compliance against a TL npm
     registry (*.tl-compliance.json sidecars) → oras push the durable snapshot
     tag → re-attach CycloneDX SBOM referrers from the build digest onto the new
-    assess digest (build attach is superseded when this task re-pushes the tag).
+    assess digest (fetch/pull CDX before re-push so Quay dropping the build
+    subject cannot break discover; attach after the new digest exists).
     Used on-push after build-npm-package-oci-ta (no on-pr promote).
     Requires PACKAGES_STATUS=has-packages and at least one .tgz in the source OCI.
     Pass PULP_READ_SECRET_NAME to mount basic-auth for gated registries
@@ -306,6 +307,15 @@ spec:
         fi
         echo "Build SOURCE_IMAGE pinned at ${SOURCE_PINNED}"
 
+        # Discover + pull CDX while the build subject still exists. Re-pushing
+        # the tag can make Quay return MANIFEST_INVALID on that digest.
+        CDX_STAGING_DIR="${WORKDIR_ROOT}/cdx-reattach"
+        rm -rf "${CDX_STAGING_DIR}"
+        export AUTHFILE
+        export SOURCE_IMAGE="${SOURCE_PINNED}"
+        export CDX_STAGING_DIR
+        "${WORKDIR_ROOT}/reattach-npm-cdx" fetch
+
         EXPIRE_LABEL=()
         [ -n "$IMAGE_EXPIRES_AFTER" ] && EXPIRE_LABEL=("--annotation" "quay.expires-after=$IMAGE_EXPIRES_AFTER")
 
@@ -353,11 +363,10 @@ spec:
         echo -n "$RESULTING_DIGEST" | tee "$(results.IMAGE_DIGEST.path)"
         echo -n "${IMAGE}@${RESULTING_DIGEST}" | tee "$(results.IMAGE_REF.path)"
 
-        # Re-attach CycloneDX from the pinned build digest (script under scripts/).
-        export AUTHFILE
-        export SOURCE_IMAGE="${SOURCE_PINNED}"
+        # Attach staged CDX onto the new assess digest (no discover on build).
         export TARGET_IMAGE="${IMAGE}@${RESULTING_DIGEST}"
-        "${WORKDIR_ROOT}/reattach-npm-cdx"
+        export IMAGE_EXPIRES_AFTER
+        "${WORKDIR_ROOT}/reattach-npm-cdx" attach
 
         echo "[$(date --utc -Ins)] End create-oci-artifact"
       computeResources:
