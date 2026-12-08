@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Re-attach CycloneDX referrers from a build OCI digest onto an assess digest.
+#
+# Assess create-oci re-pushes the same IMAGE tag as the build, which supersedes
+# the build digest and drops its referrers. Release upload discovers CDX on the
+# Snapshot image (assess), so the build's application/vnd.cyclonedx+json
+# referrers must be copied onto the new digest.
+#
+# Usage: reattach-npm-cdx
+# Environment:
+#   SOURCE_IMAGE          build ref pinned by digest (repo@sha256:…)
+#   TARGET_IMAGE          assess ref pinned by digest (repo@sha256:…)
+#   AUTHFILE              oras --registry-config path (required)
+#   IMAGE_EXPIRES_AFTER   optional quay.expires-after annotation
+#
+# Requires: bash, oras. Uses `retry` when present (oras task image).
+set -euo pipefail
+
+SOURCE_IMAGE="${SOURCE_IMAGE:-}"
+TARGET_IMAGE="${TARGET_IMAGE:-}"
+AUTHFILE="${AUTHFILE:-}"
+IMAGE_EXPIRES_AFTER="${IMAGE_EXPIRES_AFTER:-}"
+
+if [[ -z "${SOURCE_IMAGE}" ]]; then
+    echo "SOURCE_IMAGE is required (build digest pin, e.g. repo@sha256:…)" >&2
+    exit 1
+fi
+if [[ -z "${TARGET_IMAGE}" ]]; then
+    echo "TARGET_IMAGE is required (assess digest pin, e.g. repo@sha256:…)" >&2
+    exit 1
+fi
+if [[ -z "${AUTHFILE}" ]]; then
+    echo "AUTHFILE is required (oras registry-config path)" >&2
+    exit 1
+fi
+if [[ ! -f "${AUTHFILE}" ]]; then
+    echo "AUTHFILE does not exist: ${AUTHFILE}" >&2
+    exit 1
+fi
+if [[ "${SOURCE_IMAGE}" != *@sha256:* ]]; then
+    echo "SOURCE_IMAGE must be digest-pinned (got ${SOURCE_IMAGE})" >&2
+    exit 1
+fi
+if [[ "${TARGET_IMAGE}" != *@sha256:* ]]; then
+    echo "TARGET_IMAGE must be digest-pinned (got ${TARGET_IMAGE})" >&2
+    exit 1
+fi
+if ! command -v oras >/dev/null 2>&1; then
+    echo "oras is required on PATH" >&2
+    exit 1
+fi
+
+_oras() {
+    if command -v retry >/dev/null 2>&1; then
+        retry oras "$@"
+    else
+        oras "$@"
+    fi
+}
+
+echo "Re-attaching CycloneDX SBOM referrers from ${SOURCE_IMAGE} → ${TARGET_IMAGE}"
+
+CDX_DIGESTS="$(_oras discover \
+    --registry-config "${AUTHFILE}" \
+    --artifact-type "application/vnd.cyclonedx+json" \
+    --format go-template \
+    --template '{{range .manifests}}{{.digest}}{{"\n"}}{{end}}' \
+    "${SOURCE_IMAGE}" || true)"
+
+if [[ -z "${CDX_DIGESTS//[[:space:]]/}" ]]; then
+    echo "ERROR: no application/vnd.cyclonedx+json referrers on ${SOURCE_IMAGE}" >&2
+    echo "Assess requires the build task to have attached CycloneDX before re-push." >&2
+    exit 1
+fi
+
+# Repository path without tag/digest (same repo holds referrer manifests).
+SOURCE_REPO="${SOURCE_IMAGE%%@*}"
+SOURCE_REPO="${SOURCE_REPO%:*}"
+
+CDX_EXPIRE=()
+if [[ -n "${IMAGE_EXPIRES_AFTER}" ]]; then
+    CDX_EXPIRE=("--annotation" "quay.expires-after=${IMAGE_EXPIRES_AFTER}")
+fi
+
+while IFS= read -r cdx_digest; do
+    [[ -n "${cdx_digest}" ]] || continue
+    PULL_DIR="$(mktemp -d)"
+    echo "Pulling CycloneDX referrer ${SOURCE_REPO}@${cdx_digest}"
+    if ! _oras pull \
+        --registry-config "${AUTHFILE}" \
+        "${SOURCE_REPO}@${cdx_digest}" \
+        -o "${PULL_DIR}"
+    then
+        echo "Failed to pull CycloneDX referrer ${SOURCE_REPO}@${cdx_digest}" >&2
+        rm -rf "${PULL_DIR}"
+        exit 1
+    fi
+    # oras rejects absolute paths on attach (same as build-npm-package).
+    pushd "${PULL_DIR}" >/dev/null
+    shopt -s nullglob
+    cdx_files=(*)
+    shopt -u nullglob
+    if [[ ${#cdx_files[@]} -eq 0 ]]; then
+        echo "ERROR: CycloneDX referrer ${cdx_digest} pulled no files" >&2
+        popd >/dev/null
+        rm -rf "${PULL_DIR}"
+        exit 1
+    fi
+    for cdx in "${cdx_files[@]}"; do
+        [[ -f "${cdx}" ]] || continue
+        echo "Attaching ${cdx} to ${TARGET_IMAGE}"
+        if ! _oras attach \
+            --registry-config "${AUTHFILE}" \
+            "${CDX_EXPIRE[@]}" \
+            --artifact-type "application/vnd.cyclonedx+json" \
+            "${TARGET_IMAGE}" \
+            "${cdx}:application/vnd.cyclonedx+json"
+        then
+            echo "Failed to attach CycloneDX SBOM ${cdx}" >&2
+            popd >/dev/null
+            rm -rf "${PULL_DIR}"
+            exit 1
+        fi
+    done
+    popd >/dev/null
+    rm -rf "${PULL_DIR}"
+done <<< "${CDX_DIGESTS}"
+
+echo "CycloneDX referrers re-attached to ${TARGET_IMAGE}"

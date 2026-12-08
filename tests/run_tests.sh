@@ -26,6 +26,7 @@ bash "${ROOT}/test_build_npm_packages_source_writable.sh"
 bash "${ROOT}/test_assess_npm_compliance.sh"
 bash "${ROOT}/test_generate_npm_sbom.sh"
 bash "${ROOT}/test_generate_npm_cdx.sh"
+bash "${ROOT}/test_reattach_npm_cdx.sh"
 
 # Dual Node helpers only exist in the built image (or when wrappers were installed).
 if [[ -x /opt/nodejs/22/bin/node ]]; then
