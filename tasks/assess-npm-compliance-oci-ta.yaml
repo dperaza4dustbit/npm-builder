@@ -16,7 +16,9 @@ spec:
     Finalize a freshly built npm OCI artifact for release: oras pull the build
     output → verify embedded SPDX SBOM → assess compliance against a TL npm
     registry (*.tl-compliance.json sidecars) → oras push the durable snapshot
-    tag. Used on-push after build-npm-package-oci-ta (no on-pr promote).
+    tag → re-attach CycloneDX SBOM referrers from the build digest onto the new
+    assess digest (build attach is superseded when this task re-pushes the tag).
+    Used on-push after build-npm-package-oci-ta (no on-pr promote).
     Requires PACKAGES_STATUS=has-packages and at least one .tgz in the source OCI.
     Pass PULP_READ_SECRET_NAME to mount basic-auth for gated registries
     (Lightwell); leave the default does-not-exist for Calunga/public TL.
@@ -259,6 +261,8 @@ spec:
           "$(params.WORKDIR_ROOT)/artifact" \
           "$(params.WORKDIR_ROOT)/source" \
           "$@"
+        # create-oci uses the oras image (no /usr/local/bin scripts); stage for it.
+        cp /usr/local/bin/reattach-npm-cdx "$(params.WORKDIR_ROOT)/reattach-npm-cdx"
       args:
         - $(params.PACKAGES[*])
       computeResources:
@@ -279,6 +283,8 @@ spec:
       env:
         - name: IMAGE
           value: $(params.IMAGE)
+        - name: SOURCE_IMAGE
+          value: $(params.SOURCE_IMAGE)
         - name: IMAGE_EXPIRES_AFTER
           value: $(params.IMAGE_EXPIRES_AFTER)
       script: |
@@ -289,6 +295,16 @@ spec:
 
         select-oci-auth "$IMAGE" > auth.json
         AUTHFILE="$(realpath auth.json)"
+
+        # Pin the build digest before re-pushing the (often identical) tag.
+        # After push, resolving SOURCE_IMAGE by tag would hit this assess digest.
+        if ! SOURCE_PINNED="$(retry oras resolve -l \
+          --registry-config "${AUTHFILE}" "${SOURCE_IMAGE}")"
+        then
+          echo "Failed to resolve build digest for ${SOURCE_IMAGE}" >&2
+          exit 1
+        fi
+        echo "Build SOURCE_IMAGE pinned at ${SOURCE_PINNED}"
 
         EXPIRE_LABEL=()
         [ -n "$IMAGE_EXPIRES_AFTER" ] && EXPIRE_LABEL=("--annotation" "quay.expires-after=$IMAGE_EXPIRES_AFTER")
@@ -336,6 +352,12 @@ spec:
         echo -n "$IMAGE" | tee "$(results.IMAGE_URL.path)"
         echo -n "$RESULTING_DIGEST" | tee "$(results.IMAGE_DIGEST.path)"
         echo -n "${IMAGE}@${RESULTING_DIGEST}" | tee "$(results.IMAGE_REF.path)"
+
+        # Re-attach CycloneDX from the pinned build digest (script under scripts/).
+        export AUTHFILE
+        export SOURCE_IMAGE="${SOURCE_PINNED}"
+        export TARGET_IMAGE="${IMAGE}@${RESULTING_DIGEST}"
+        "${WORKDIR_ROOT}/reattach-npm-cdx"
 
         echo "[$(date --utc -Ins)] End create-oci-artifact"
       computeResources:
