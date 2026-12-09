@@ -12,11 +12,20 @@ die() { echo "FAIL: $*" >&2; fail=1; }
 
 make_tarball() {
     local dest="$1" name="$2" version="$3" purl="$4"
+    local license_json="${5:-}" license_file_name="${6:-}" license_file_body="${7:-}"
     local dir
     dir="$(mktemp -d)"
     mkdir -p "${dir}/package/sboms"
-    jq -n --arg name "${name}" --arg version "${version}" \
-        '{name: $name, version: $version}' > "${dir}/package/package.json"
+    if [[ -n "${license_json}" ]]; then
+        jq -n --arg name "${name}" --arg version "${version}" --argjson license "${license_json}" \
+            '{name: $name, version: $version, license: $license}' > "${dir}/package/package.json"
+    else
+        jq -n --arg name "${name}" --arg version "${version}" \
+            '{name: $name, version: $version}' > "${dir}/package/package.json"
+    fi
+    if [[ -n "${license_file_name}" ]]; then
+        printf '%s\n' "${license_file_body}" > "${dir}/package/${license_file_name}"
+    fi
     jq -n --arg name "${name}" --arg version "${version}" --arg purl "${purl}" \
         '{
           spdxVersion: "SPDX-2.3",
@@ -56,6 +65,51 @@ run_case() {
         "${GEN}"
 }
 
+assert_subject_shape() {
+    local doc="$1"
+    local comps meta_comp components_bom ancestor_bom tools tools_ver supplier_url schema
+    comps="$(jq -c '.components' "${doc}")"
+    meta_comp="$(jq -r '.metadata.component // empty' "${doc}")"
+    components_bom="$(jq -r '.components[0]["bom-ref"]' "${doc}")"
+    ancestor_bom="$(jq -r '.components[0].pedigree.ancestors[0]["bom-ref"] // empty' "${doc}")"
+    tools="$(jq -r '.metadata.tools.components[0].name' "${doc}")"
+    tools_ver="$(jq -r '.metadata.tools.components[0].version // empty' "${doc}")"
+    supplier_url="$(jq -r '.metadata.supplier.url[0]' "${doc}")"
+    schema="$(jq -r '.["$schema"] // empty' "${doc}")"
+    [[ "$(jq -r '.components | length' "${doc}")" == "1" ]] || die "expected components[0] ${comps}"
+    # Subject is components[0] only (PNC shape); no metadata.component.
+    [[ -n "${components_bom}" && "${components_bom}" != "null" ]] \
+        || die "components[0] must carry bom-ref"
+    [[ -z "${meta_comp}" || "${meta_comp}" == "null" ]] \
+        || die "metadata.component must be absent (${meta_comp})"
+    [[ "$(jq '[.. | objects | .["bom-ref"]? // empty] | length' "${doc}")" \
+        == "$(jq '[.. | objects | .["bom-ref"]? // empty] | unique | length' "${doc}")" ]] \
+        || die "duplicate bom-ref in document"
+    [[ -z "${ancestor_bom}" ]] || die "ancestor must not carry bom-ref (${ancestor_bom})"
+    [[ "${tools}" == "write_npm_cdx" ]] || die "tools ${tools}"
+    [[ -n "${tools_ver}" ]] || die "tools version missing"
+    [[ "${supplier_url}" == "https://www.redhat.com" ]] \
+        || die "supplier url ${supplier_url}"
+    [[ "$(jq -r '.components[0].supplier.name' "${doc}")" == "Red Hat Lightwell" ]] \
+        || die "component supplier missing"
+    [[ "${schema}" == "http://cyclonedx.org/schema/bom-1.7.schema.json" ]] \
+        || die "\$schema ${schema}"
+}
+
+assert_hashes() {
+    local doc="$1" tgz="$2"
+    local got_sha1 got_sha256 got_sha512 exp_sha1 exp_sha256 exp_sha512
+    got_sha1="$(jq -r '.components[0].hashes[] | select(.alg=="SHA-1") | .content' "${doc}")"
+    got_sha256="$(jq -r '.components[0].hashes[] | select(.alg=="SHA-256") | .content' "${doc}")"
+    got_sha512="$(jq -r '.components[0].hashes[] | select(.alg=="SHA-512") | .content' "${doc}")"
+    exp_sha1="$(sha1sum "${tgz}" | awk '{print $1}')"
+    exp_sha256="$(sha256sum "${tgz}" | awk '{print $1}')"
+    exp_sha512="$(sha512sum "${tgz}" | awk '{print $1}')"
+    [[ "${got_sha1}" == "${exp_sha1}" ]] || die "SHA-1 ${got_sha1} != ${exp_sha1}"
+    [[ "${got_sha256}" == "${exp_sha256}" ]] || die "SHA-256 mismatch"
+    [[ "${got_sha512}" == "${exp_sha512}" ]] || die "SHA-512 mismatch"
+}
+
 # --- validated: ancestor, empty patches, no git read ---
 work="$(mktemp -d)"
 mkdir -p "${work}/source/packages/left-pad/1.2.3" "${work}/artifact"
@@ -66,31 +120,143 @@ jq -n --arg url "https://invalid.example/does-not-exist.git" '{
   upstream: {version: "1.2.3", source: {url: "https://example.test/left-pad.git", ref: "1.2.3"}},
   source: {url: $url, ref: "1.2.3"}
 }' > "${work}/source/packages/left-pad/1.2.3/manifest.json"
-make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3"
+make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3" \
+    '"MIT"'
 printf '%s\n' "packages/left-pad/1.2.3" > "${work}/built.txt"
 if run_case "${work}"; then
     doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
-    comp="$(jq -c '.metadata.component' "${doc}")"
-    name="$(jq -r '.metadata.component.name' "${doc}")"
-    version="$(jq -r '.metadata.component.version' "${doc}")"
-    purl="$(jq -r '.metadata.component.purl' "${doc}")"
-    patches="$(jq -c '.metadata.component.pedigree.patches' "${doc}")"
-    ancestor="$(jq -r '.metadata.component.pedigree.ancestors[0].version' "${doc}")"
-    supplier="$(jq -r '.metadata.supplier.name' "${doc}")"
+    name="$(jq -r '.components[0].name' "${doc}")"
+    version="$(jq -r '.components[0].version' "${doc}")"
+    purl="$(jq -r '.components[0].purl' "${doc}")"
+    patches="$(jq -c '.components[0].pedigree.patches // empty' "${doc}")"
+    ancestor="$(jq -r '.components[0].pedigree.ancestors[0].version' "${doc}")"
+    notes="$(jq -r '.components[0].pedigree.notes' "${doc}")"
+    license_id="$(jq -r '.components[0].licenses[0].license.id' "${doc}")"
+    license_ack="$(jq -r '.components[0].licenses[0].license.acknowledgement // empty' "${doc}")"
     vulns="$(jq '.vulnerabilities // empty' "${doc}")"
-    comps="$(jq -c '.components' "${doc}")"
     [[ "${name}" == "left-pad" && "${version}" == "1.2.3" ]] || die "validated identity ${name}@${version}"
     [[ "${purl}" == "pkg:npm/left-pad@1.2.3?repository_url=https%3A%2F%2Fexample.test%2Fnpm%2Fvalidated" ]] \
         || die "validated purl ${purl}"
-    [[ "${patches}" == "[]" && "${ancestor}" == "1.2.3" ]] || die "validated pedigree patches=${patches} ancestor=${ancestor}"
-    [[ "${supplier}" == "Red Hat Lightwell" && -z "${vulns}" && "${comps}" == "[]" ]] \
-        || die "validated supplier/vex/components ${comps}"
-    [[ -n "${comp}" ]] || die "validated missing component"
-    pass "validated SBOM has ancestor and empty patches"
+    [[ -z "${patches}" && "${ancestor}" == "1.2.3" ]] || die "validated pedigree patches=${patches} ancestor=${ancestor}"
+    [[ "${notes}" == "Lightwell validated build of left-pad 1.2.3." ]] || die "validated notes ${notes}"
+    [[ "${notes}" != *"Build "* ]] || die "notes still contain redundant Build clause"
+    [[ "${license_id}" == "MIT" && -z "${vulns}" ]] || die "validated license/vex ${license_id}"
+    [[ "${license_ack}" == "declared" ]] || die "validated license acknowledgement ${license_ack}"
+    assert_subject_shape "${doc}"
+    assert_hashes "${doc}" "${work}/artifact/left-pad-1.2.3.tgz"
+    pass "validated SBOM has ancestor, hashes, license, and no empty patches"
 else
     die "validated generate-npm-cdx failed"
 fi
 rm -rf "${work}"
+
+# --- SEE LICENSE IN ./LICENSE → SPDX id from file ---
+work="$(mktemp -d)"
+mkdir -p "${work}/source/packages/gateway/2.5.6" "${work}/artifact"
+jq -n '{
+  name: "@apollo/gateway", version: "2.5.6", stream: "validated",
+  upstream: {version: "2.5.6"}, source: {url: "https://example.test/x.git", ref: "2.5.6"}
+}' > "${work}/source/packages/gateway/2.5.6/manifest.json"
+make_tarball "${work}/artifact/gateway-2.5.6.tgz" "@apollo/gateway" "2.5.6" \
+    "pkg:npm/%40apollo/gateway@2.5.6" \
+    '"SEE LICENSE IN ./LICENSE"' \
+    "LICENSE" \
+    $'Elastic License 2.0\n\nURL: https://www.elastic.co/licensing/elastic-license\n'
+printf '%s\n' "packages/gateway/2.5.6" > "${work}/built.txt"
+if run_case "${work}"; then
+    doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
+    license_id="$(jq -r '.components[0].licenses[0].license.id' "${doc}")"
+    ancestor_bom="$(jq -r '.components[0].pedigree.ancestors[0]["bom-ref"] // empty' "${doc}")"
+    [[ "${license_id}" == "Elastic-2.0" ]] || die "SEE LICENSE IN id ${license_id}"
+    [[ -z "${ancestor_bom}" ]] || die "validated same-version ancestor bom-ref ${ancestor_bom}"
+    pass "SEE LICENSE IN LICENSE maps to Elastic-2.0 without ancestor bom-ref"
+else
+    die "SEE LICENSE IN generate-npm-cdx failed"
+fi
+rm -rf "${work}"
+
+# --- unknown license text fail-opens to license.name ---
+work="$(mktemp -d)"
+mkdir -p "${work}/source/packages/left-pad/1.2.3" "${work}/artifact"
+jq -n '{
+  name: "left-pad", version: "1.2.3", stream: "validated",
+  upstream: {version: "1.2.3"}, source: {url: "https://example.test/x.git", ref: "1.2.3"}
+}' > "${work}/source/packages/left-pad/1.2.3/manifest.json"
+make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3" \
+    '"Custom Company License v3"'
+printf '%s\n' "packages/left-pad/1.2.3" > "${work}/built.txt"
+if run_case "${work}"; then
+    doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
+    license_name="$(jq -r '.components[0].licenses[0].license.name' "${doc}")"
+    license_id="$(jq -r '.components[0].licenses[0].license.id // empty' "${doc}")"
+    [[ "${license_name}" == "Custom Company License v3" && -z "${license_id}" ]] \
+        || die "fail-open license name=${license_name} id=${license_id}"
+    pass "unknown license fail-opens to license.name"
+else
+    die "unknown license generate-npm-cdx failed"
+fi
+rm -rf "${work}"
+
+# --- no declared license → NOASSERTION ---
+work="$(mktemp -d)"
+mkdir -p "${work}/source/packages/left-pad/1.2.3" "${work}/artifact"
+jq -n '{
+  name: "left-pad", version: "1.2.3", stream: "validated",
+  upstream: {version: "1.2.3"}, source: {url: "https://example.test/x.git", ref: "1.2.3"}
+}' > "${work}/source/packages/left-pad/1.2.3/manifest.json"
+make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3"
+printf '%s\n' "packages/left-pad/1.2.3" > "${work}/built.txt"
+if run_case "${work}"; then
+    doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
+    license_name="$(jq -r '.components[0].licenses[0].license.name' "${doc}")"
+    license_id="$(jq -r '.components[0].licenses[0].license.id // empty' "${doc}")"
+    license_ack="$(jq -r '.components[0].licenses[0].license.acknowledgement // empty' "${doc}")"
+    [[ "${license_name}" == "NOASSERTION" && -z "${license_id}" && -z "${license_ack}" ]] \
+        || die "NOASSERTION name=${license_name} id=${license_id} ack=${license_ack}"
+    pass "undeclared license writes NOASSERTION"
+else
+    die "undeclared license generate-npm-cdx failed"
+fi
+rm -rf "${work}"
+
+# --- non-SPDX tokens never land in license.id (schema-invalid); expressions;
+#     full SPDX enum covers ids outside the old shortlist (BSD-4-Clause) ---
+# "<package.json license JSON>|<jq path that must equal the value>"
+for case in \
+    '"UNLICENSED"|.components[0].licenses[0].license.name' \
+    '"BSD"|.components[0].licenses[0].license.name' \
+    '"MIT OR Apache-2.0"|.components[0].licenses[0].expression' \
+    '"(MIT AND Zlib)"|.components[0].licenses[0].expression' \
+    '"mit"|.components[0].licenses[0].license.id' \
+    '"BSD-4-Clause"|.components[0].licenses[0].license.id'
+do
+    license_json="${case%%|*}"
+    path="${case#*|}"
+    work="$(mktemp -d)"
+    mkdir -p "${work}/source/packages/left-pad/1.2.3" "${work}/artifact"
+    jq -n '{
+      name: "left-pad", version: "1.2.3", stream: "validated",
+      upstream: {version: "1.2.3"}, source: {url: "https://example.test/x.git", ref: "1.2.3"}
+    }' > "${work}/source/packages/left-pad/1.2.3/manifest.json"
+    make_tarball "${work}/artifact/left-pad-1.2.3.tgz" left-pad 1.2.3 "pkg:npm/left-pad@1.2.3" \
+        "${license_json}"
+    printf '%s\n' "packages/left-pad/1.2.3" > "${work}/built.txt"
+    if run_case "${work}"; then
+        doc="$(find "${work}/cdx" -name '*.bom.json' | head -1)"
+        want="$(jq -r . <<<"${license_json}")"
+        [[ "${want}" == "mit" ]] && want="MIT"   # known ids are canonicalized
+        got="$(jq -r "${path} // empty" "${doc}")"
+        id="$(jq -r '.components[0].licenses[0].license.id // empty' "${doc}")"
+        if [[ "${got}" == "${want}" ]] && { [[ "${path}" == *".id" ]] || [[ -z "${id}" ]]; }; then
+            pass "license ${license_json} -> ${path}"
+        else
+            die "license ${license_json}: ${path}=${got} id=${id}"
+        fi
+    else
+        die "license ${license_json} generate-npm-cdx failed"
+    fi
+    rm -rf "${work}"
+done
 
 # --- missing repository url ---
 work="$(mktemp -d)"
@@ -160,18 +326,21 @@ jq -n --arg url "${repo}" '{
   source: {url: $url, ref: "1.2.3-rhlw.1-cve-CVE-2020-1111"}
 }' > "${work}/source/packages/left-pad/1.2.4-rhlw.1/manifest.json"
 make_tarball "${work}/artifact/left-pad-1.2.4-rhlw.1.tgz" left-pad "1.2.4-rhlw.1" \
-    "pkg:npm/left-pad@1.2.4-rhlw.1"
+    "pkg:npm/left-pad@1.2.4-rhlw.1" '"Apache-2.0"'
 printf '%s\n' "packages/left-pad/1.2.4-rhlw.1" > "${work}/built.txt"
 if run_case "${work}"; then
     doc="$(find "${work}/cdx" -name '*.bom.json')"
-    ids="$(jq -r '.metadata.component.pedigree.patches[].resolves[0].id' "${doc}" | LC_ALL=C sort | paste -sd, -)"
-    diff="$(jq -r '.metadata.component.pedigree.patches[0].diff.url' "${doc}")"
-    ancestor="$(jq -r '.metadata.component.pedigree.ancestors[0].version' "${doc}")"
-    notes="$(jq -r '.metadata.component.pedigree.notes' "${doc}")"
+    ids="$(jq -r '.components[0].pedigree.patches[].resolves[0].id' "${doc}" | LC_ALL=C sort | paste -sd, -)"
+    diff="$(jq -r '.components[0].pedigree.patches[0].diff.url' "${doc}")"
+    ancestor="$(jq -r '.components[0].pedigree.ancestors[0].version' "${doc}")"
+    notes="$(jq -r '.components[0].pedigree.notes' "${doc}")"
     [[ "${ids}" == "CVE-2024-1234,CVE-2024-9999" ]] || die "remediated patch ids ${ids}"
     [[ "${diff}" == "${repo}/commit/${sha}" ]] || die "remediated diff url ${diff}"
     [[ "${ancestor}" == "1.2.3" ]] || die "remediated ancestor ${ancestor}"
     [[ "${notes}" == *"backported security fixes"* ]] || die "remediated notes ${notes}"
+    [[ "${notes}" != *"Build "* ]] || die "remediated notes still contain Build"
+    assert_subject_shape "${doc}"
+    assert_hashes "${doc}" "${work}/artifact/left-pad-1.2.4-rhlw.1.tgz"
     pass "remediated SBOM patches come from Lightwell-Fix trailers"
 else
     die "remediated generate-npm-cdx failed"
@@ -220,11 +389,11 @@ make_tarball "${work}/artifact/left-pad.tgz" left-pad "1.2.4-rhlw.1.n.1" \
 printf '%s\n' "packages/left-pad/1.2.4-rhlw.1.n.1" > "${work}/built.txt"
 if run_case "${work}"; then
     doc="$(find "${work}/cdx" -name '*.bom.json')"
-    patches="$(jq -c '.metadata.component.pedigree.patches' "${doc}")"
-    notes="$(jq -r '.metadata.component.pedigree.notes' "${doc}")"
-    [[ "${patches}" == "[]" ]] || die "novel LW patches ${patches}"
+    patches="$(jq -c '.components[0].pedigree.patches // empty' "${doc}")"
+    notes="$(jq -r '.components[0].pedigree.notes' "${doc}")"
+    [[ -z "${patches}" ]] || die "novel LW patches ${patches}"
     [[ "${notes}" == *"novel fix"* ]] || die "novel notes ${notes}"
-    pass "novel LW trailer keeps patches empty"
+    pass "novel LW trailer omits empty patches"
 else
     die "novel generate-npm-cdx failed"
 fi
@@ -238,7 +407,7 @@ jq -n '{name:"@scope/pkg",version:"1.0.0",stream:"validated",upstream:{version:"
 make_tarball "${work}/artifact/pkg.tgz" "@scope/pkg" "1.0.0" "pkg:npm/%40scope/pkg@1.0.0"
 printf '%s\n' "packages/@scope/pkg/1.0.0" > "${work}/built.txt"
 if run_case "${work}"; then
-    purl="$(jq -r '.metadata.component.purl' "${work}/cdx/"*.bom.json)"
+    purl="$(jq -r '.components[0].purl' "${work}/cdx/"*.bom.json)"
     [[ "${purl}" == "pkg:npm/%40scope/pkg@1.0.0?repository_url=https%3A%2F%2Fexample.test%2Fnpm%2Fvalidated" ]] \
         || die "scoped purl ${purl}"
     pass "scoped package purl matches SPDX base"
