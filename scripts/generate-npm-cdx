@@ -276,6 +276,7 @@ while IFS= read -r pkg; do
         CDX_ANCESTOR_PURL="${ancestor_purl}" \
         CDX_REPOSITORY_URL="${SBOM_REPOSITORY_URL}" \
         CDX_STREAM="${stream}" \
+        CDX_TGZ="${tgz}" \
         CDX_DIFF_URL="${diff_url}" \
         CDX_VULN_IDS="${vuln_ids}" \
             python3 "${WRITER}" "${out}"
