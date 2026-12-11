@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Enqueue a package PURL to the dead-letter lane after a release factory build
+# failure. Soft-fails (exit 0) by default so enqueue problems never mask the
+# original build exit code. Uses SOURCE_ROOT/hack/npm_priority.py like flush.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: enqueue-npm-priority-dead-letter --manifest PATH [--pkg-dir DIR]
+
+Reads name/version from the recipe manifest and enqueues pkg:npm/name@version
+to dead-letter via npm_priority.py.
+
+Environment:
+  LIGHTWELL_BUILD_INTENT   Must be "release" (scratch skips)
+  DEAD_LETTER_ON_FAILURE   Must be "true"/"1" (LKO sets on final retry only)
+  GITLAB_TOKEN             Write token for npm_priority.py
+  SOURCE_ROOT              calunga-javascript checkout
+  DEAD_LETTER_NOTE         Optional extra note text (PR / PipelineRun URL)
+  COMMIT_SHA / REVISION    Optional commit identity for the note
+  PIPELINE_RUN / PIPELINERUN_NAME / TEKTON_PIPELINE_RUN
+                           Optional PipelineRun name for the note
+  PULL_REQUEST_NUMBER / PULL_NUMBER / GITHUB_PULL_REQUEST
+                           Optional PR number for the note
+  FLUSH_PRIORITY_STRICT=1  Exit non-zero on enqueue failure
+  NPM_BUILDER_PYTHON       Override python for npm_priority.py (default: 3.9)
+EOF
+}
+
+MANIFEST=""
+PKG_DIR=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --manifest)
+            MANIFEST="$2"
+            shift 2
+            ;;
+        --pkg-dir)
+            PKG_DIR="$2"
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unknown arg: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+_npm_priority_common() {
+    local d
+    d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${d}/lib/npm-priority-common.sh" ]]; then
+        echo "${d}/lib/npm-priority-common.sh"
+    elif [[ -f "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/npm-priority-common.sh" ]]; then
+        echo "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/npm-priority-common.sh"
+    else
+        echo "npm-priority-common.sh not found" >&2
+        return 1
+    fi
+}
+
+NPM_PRIORITY_SCRIPT_TAG=enqueue-npm-priority-dead-letter
+# shellcheck source=lib/npm-priority-common.sh
+source "$(_npm_priority_common)"
+soft_fail() { npm_priority_soft_fail "$@"; }
+
+if [[ "${LIGHTWELL_BUILD_INTENT:-}" != "release" ]]; then
+    echo "[enqueue-npm-priority-dead-letter] skip (intent=${LIGHTWELL_BUILD_INTENT:-unset})" >&2
+    exit 0
+fi
+
+case "${DEAD_LETTER_ON_FAILURE:-false}" in
+    true | True | TRUE | 1) ;;
+    *)
+        echo "[enqueue-npm-priority-dead-letter] skip (DEAD_LETTER_ON_FAILURE=${DEAD_LETTER_ON_FAILURE:-unset}; want true on final attempt)" >&2
+        exit 0
+        ;;
+esac
+
+if [[ -z "${MANIFEST}" || ! -f "${MANIFEST}" ]]; then
+    soft_fail "manifest missing: ${MANIFEST:-unset}"
+fi
+
+npm_priority_require_cli
+python="$(npm_priority_resolve_python)"
+
+purl="$("${python}" - "${MANIFEST}" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+name = (data.get("name") or "").strip()
+version = (data.get("version") or "").strip()
+if not name or not version:
+    sys.exit("manifest missing name/version")
+print(f"pkg:npm/{name}@{version}")
+PY
+)" || soft_fail "could not read name/version from ${MANIFEST}"
+
+note_parts=("factory-release-failed")
+if [[ -n "${PKG_DIR}" ]]; then
+    note_parts+=("pkg=${PKG_DIR}")
+fi
+for key in PIPELINE_RUN PIPELINERUN_NAME TEKTON_PIPELINE_RUN; do
+    if [[ -n "${!key:-}" ]]; then
+        note_parts+=("pipelinerun=${!key}")
+        break
+    fi
+done
+for key in COMMIT_SHA REVISION; do
+    if [[ -n "${!key:-}" ]]; then
+        note_parts+=("commit=${!key}")
+        break
+    fi
+done
+for key in PULL_REQUEST_NUMBER PULL_NUMBER GITHUB_PULL_REQUEST; do
+    if [[ -n "${!key:-}" ]]; then
+        note_parts+=("pr=${!key}")
+        break
+    fi
+done
+if [[ -n "${DEAD_LETTER_NOTE:-}" ]]; then
+    note_parts+=("${DEAD_LETTER_NOTE}")
+fi
+note="$(IFS='; '; echo "${note_parts[*]}")"
+
+echo "[enqueue-npm-priority-dead-letter] enqueue ${purl} → dead-letter" >&2
+if ! "${python}" "${PRIORITY_PY}" enqueue \
+    --lane dead-letter \
+    --purl "${purl}" \
+    --source factory-release-failed \
+    --note "${note}" \
+    --packages-dir "${PACKAGES_DIR}"; then
+    soft_fail "npm_priority.py enqueue failed for ${purl}"
+fi
+
+echo "[enqueue-npm-priority-dead-letter] done" >&2
