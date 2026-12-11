@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# Batch-enqueue PURLs into npm-onboarding-priority from proxy miss logs and/or
+# assess compliance sidecars via calunga-javascript hack/npm_priority.py (same
+# checkout pattern as apply-publish-version-override). No-op unless
+# LIGHTWELL_BUILD_INTENT=release and GITLAB_TOKEN is set. Soft-fails by default
+# (exit 0) so builds are not blocked.
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: flush-npm-priority-queue [--miss-log PATH] [--artifact-dir PATH]
+
+Reads PROXY_MISS_LOG (tarball misses → factory-toolchain) and/or
+*.tl-compliance.json missing_gaps under --artifact-dir (→ dependency-closure).
+Enqueues through SOURCE_ROOT/hack/npm_priority.py (calunga-javascript checkout).
+
+Environment:
+  LIGHTWELL_BUILD_INTENT   Must be "release" to enqueue (scratch skips)
+  GITLAB_TOKEN             Write token for npm-onboarding-priority (CLI)
+  SOURCE_ROOT              Recipe checkout containing hack/npm_priority.py
+  PROXY_MISS_LOG           JSONL from dual-registry-proxy
+  PROXY_ENQUEUE_ALLOWLIST  Optional file: one package name per line (filter)
+  FLUSH_PRIORITY_STRICT=1  Exit non-zero on enqueue failure
+  NPM_BUILDER_PYTHON       Override python for npm_priority.py (default: 3.9)
+EOF
+}
+
+MISS_LOG="${PROXY_MISS_LOG:-/tmp/npm-proxy-misses.jsonl}"
+ARTIFACT_DIR=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --miss-log)
+            MISS_LOG="$2"
+            shift 2
+            ;;
+        --artifact-dir)
+            ARTIFACT_DIR="$2"
+            shift 2
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "unknown arg: $1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
+
+_npm_priority_common() {
+    local d
+    d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${d}/lib/npm-priority-common.sh" ]]; then
+        echo "${d}/lib/npm-priority-common.sh"
+    elif [[ -f "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/npm-priority-common.sh" ]]; then
+        echo "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/npm-priority-common.sh"
+    else
+        echo "npm-priority-common.sh not found" >&2
+        return 1
+    fi
+}
+
+NPM_PRIORITY_SCRIPT_TAG=flush-npm-priority-queue
+# shellcheck source=lib/npm-priority-common.sh
+source "$(_npm_priority_common)"
+soft_fail() { npm_priority_soft_fail "$@"; }
+
+if [[ "${LIGHTWELL_BUILD_INTENT:-}" != "release" ]]; then
+    echo "[flush-npm-priority-queue] skip (LIGHTWELL_BUILD_INTENT=${LIGHTWELL_BUILD_INTENT:-unset}, want release)" >&2
+    exit 0
+fi
+
+npm_priority_require_cli
+python="$(npm_priority_resolve_python)"
+
+allowlisted() {
+    local name="$1"
+    [[ -z "${PROXY_ENQUEUE_ALLOWLIST:-}" ]] && return 0
+    [[ -f "${PROXY_ENQUEUE_ALLOWLIST}" ]] || return 0
+    grep -Fxq "${name}" "${PROXY_ENQUEUE_ALLOWLIST}"
+}
+
+collect_factory_purls() {
+    python3 - "$MISS_LOG" <<'PY'
+import json, sys
+path = sys.argv[1]
+seen = set()
+try:
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("kind") != "tarball":
+                continue
+            # Resolve log includes Lightwell hits; only upstream misses enqueue.
+            source = obj.get("source") or "npmjs"
+            if source == "lightwell":
+                continue
+            name, ver = obj.get("name"), obj.get("version")
+            if not name or not ver:
+                continue
+            purl = f"pkg:npm/{name}@{ver}"
+            if purl not in seen:
+                seen.add(purl)
+                print(purl)
+except FileNotFoundError:
+    pass
+PY
+}
+
+collect_closure_purls() {
+    local dir="$1"
+    [[ -d "${dir}" ]] || return 0
+    python3 - "$dir" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+seen = set()
+for path in sorted(root.rglob("*.tl-compliance.json")):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        continue
+    for gap in data.get("missing_gaps") or []:
+        name = gap.get("name") if isinstance(gap, dict) else None
+        ver = gap.get("version") if isinstance(gap, dict) else None
+        if not name or not ver:
+            continue
+        purl = f"pkg:npm/{name}@{ver}"
+        if purl not in seen:
+            seen.add(purl)
+            print(purl)
+PY
+}
+
+filter_allowlist() {
+    local purl name
+    while IFS= read -r purl; do
+        [[ -n "${purl}" ]] || continue
+        name="${purl#pkg:npm/}"
+        name="${name%@*}"
+        if allowlisted "${name}"; then
+            printf '%s\n' "${purl}"
+        fi
+    done
+}
+
+FACTORY_PURLS=()
+while IFS= read -r _purl; do
+    [[ -n "${_purl}" ]] && FACTORY_PURLS+=("${_purl}")
+done < <(collect_factory_purls | filter_allowlist || true)
+CLOSURE_PURLS=()
+while IFS= read -r _purl; do
+    [[ -n "${_purl}" ]] && CLOSURE_PURLS+=("${_purl}")
+done < <(collect_closure_purls "${ARTIFACT_DIR}" || true)
+
+if [[ ${#FACTORY_PURLS[@]} -eq 0 && ${#CLOSURE_PURLS[@]} -eq 0 ]]; then
+    echo "[flush-npm-priority-queue] nothing to enqueue" >&2
+    exit 0
+fi
+
+enqueue_lane() {
+    local lane="$1"
+    shift
+    local -a purls=("$@")
+    [[ ${#purls[@]} -eq 0 ]] && return 0
+
+    local csv
+    csv="$(mktemp)"
+    {
+        echo "purl"
+        local p
+        for p in "${purls[@]}"; do
+            printf '%s\n' "${p}"
+        done
+    } > "${csv}"
+
+    echo "[flush-npm-priority-queue] enqueue ${#purls[@]} purl(s) → ${lane} via npm_priority.py" >&2
+    if ! "${python}" "${PRIORITY_PY}" enqueue \
+        --lane "${lane}" \
+        --csv "${csv}" \
+        --source factory-flush \
+        --packages-dir "${PACKAGES_DIR}"; then
+        rm -f "${csv}"
+        soft_fail "npm_priority.py enqueue failed for lane ${lane}"
+    fi
+    rm -f "${csv}"
+}
+
+if [[ ${#FACTORY_PURLS[@]} -gt 0 ]]; then
+    enqueue_lane factory-toolchain "${FACTORY_PURLS[@]}"
+fi
+if [[ ${#CLOSURE_PURLS[@]} -gt 0 ]]; then
+    enqueue_lane dependency-closure "${CLOSURE_PURLS[@]}"
+fi
+
+echo "[flush-npm-priority-queue] done" >&2

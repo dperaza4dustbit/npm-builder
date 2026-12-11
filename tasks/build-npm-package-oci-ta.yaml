@@ -79,8 +79,53 @@ spec:
       description: >-
         scratch or release. A publish-version override is refused unless this
         is scratch. release is the fail-closed default for RPA targets.
+        release also enables priority-queue flush of dual-registry proxy misses.
       type: string
       default: "release"
+    - name: DEAD_LETTER_ON_FAILURE
+      description: >-
+        When "true", a failed release build enqueues the package PURL to the
+        npm-onboarding-priority dead-letter lane. LKO sets this only on the
+        final retry attempt so earlier transient failures do not pollute triage.
+      type: string
+      default: "false"
+    - name: TL_NPM_REGISTRY_URL
+      description: >-
+        Lightwell validated npm registry base for the dual-registry proxy
+        (prefer this, then upstream npmjs on 404).
+      type: string
+      default: https://packages.redhat.com/api/pulp-content/lightwell/javascript/validated
+    - name: DUAL_REGISTRY_PROXY
+      description: >-
+        When "1", prefer TL_NPM_REGISTRY_URL via the in-image dumb proxy for
+        npm/yarn/pnpm installs. Requires PULP_READ_SECRET_NAME credentials.
+      type: string
+      default: "0"
+    - name: PULP_READ_SECRET_NAME
+      description: >-
+        Secret with SERVICE_ACCOUNT_USERNAME / SERVICE_ACCOUNT_PASSWORD for
+        gated TL registry reads (proxy). Default does-not-exist skips auth mount.
+      type: string
+      default: does-not-exist
+    - name: PRIORITY_GIT_AUTH_SECRET_NAME
+      description: >-
+        basic-auth Secret (username=oauth2, password=token) with write access to
+        npm-onboarding-priority. Used on release to enqueue factory-toolchain
+        misses. Default does-not-exist skips mount.
+      type: string
+      default: does-not-exist
+    - name: TASK_BUILD_NPM_PACKAGE_BUNDLE
+      description: >-
+        Digest-pinned Tekton bundle used for this build task (recorded in
+        *.factory-resolve.json). Empty skips.
+      type: string
+      default: ""
+    - name: TASK_ASSESS_NPM_COMPLIANCE_BUNDLE
+      description: >-
+        Digest-pinned Tekton bundle for the assess task in the same PipelineRun
+        (recorded in *.factory-resolve.json). Empty skips.
+      type: string
+      default: ""
     - name: caTrustConfigMapKey
       type: string
       default: ca-bundle.crt
@@ -110,6 +155,14 @@ spec:
           - key: $(params.caTrustConfigMapKey)
             path: ca-bundle.crt
         name: $(params.caTrustConfigMapName)
+        optional: true
+    - name: pulp-secret
+      secret:
+        secretName: $(params.PULP_READ_SECRET_NAME)
+        optional: true
+    - name: priority-git-auth
+      secret:
+        secretName: $(params.PRIORITY_GIT_AUTH_SECRET_NAME)
         optional: true
     - name: workdir
       emptyDir: {}
@@ -155,16 +208,46 @@ spec:
           value: $(params.LIGHTWELL_SCRATCH_PUBLISH_VERSION)
         - name: LIGHTWELL_BUILD_INTENT
           value: $(params.LIGHTWELL_BUILD_INTENT)
+        - name: DEAD_LETTER_ON_FAILURE
+          value: $(params.DEAD_LETTER_ON_FAILURE)
         - name: PUBLISH_TO_PULP
           value: $(params.PUBLISH_TO_PULP)
+        - name: DUAL_REGISTRY_PROXY
+          value: $(params.DUAL_REGISTRY_PROXY)
+        - name: TL_NPM_REGISTRY_URL
+          value: $(params.TL_NPM_REGISTRY_URL)
+        - name: LIGHTWELL_REGISTRY_URL
+          value: $(params.TL_NPM_REGISTRY_URL)
+        - name: BUILDER_IMAGE
+          value: $(params.BUILDER_IMAGE)
+        - name: PROXY_MISS_LOG
+          value: $(params.WORKDIR_ROOT)/npm-proxy-resolves.jsonl
       volumeMounts:
         - mountPath: /mnt/trusted-ca
           name: trusted-ca
           readOnly: true
-      command:
-        - build-npm-packages
+        - mountPath: /mnt/pulp-secret
+          name: pulp-secret
+          readOnly: true
+        - mountPath: /mnt/priority-git-auth
+          name: priority-git-auth
+          readOnly: true
       args:
         - $(params.PACKAGES[*])
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+        if [[ -f /mnt/pulp-secret/SERVICE_ACCOUNT_USERNAME ]]; then
+          export SERVICE_ACCOUNT_USERNAME="$(cat /mnt/pulp-secret/SERVICE_ACCOUNT_USERNAME)"
+        fi
+        if [[ -f /mnt/pulp-secret/SERVICE_ACCOUNT_PASSWORD ]]; then
+          export SERVICE_ACCOUNT_PASSWORD="$(cat /mnt/pulp-secret/SERVICE_ACCOUNT_PASSWORD)"
+        fi
+        # basic-auth secret: username=oauth2, password=token
+        if [[ -f /mnt/priority-git-auth/password ]]; then
+          export GITLAB_TOKEN="$(cat /mnt/priority-git-auth/password)"
+        fi
+        exec build-npm-packages "$@"
       computeResources:
         limits:
           cpu: "4"
@@ -174,6 +257,17 @@ spec:
           memory: 4Gi
     - name: collect-artifacts
       image: $(params.BUILDER_IMAGE)
+      env:
+        - name: BUILDER_IMAGE
+          value: $(params.BUILDER_IMAGE)
+        - name: PROXY_MISS_LOG
+          value: $(params.WORKDIR_ROOT)/npm-proxy-resolves.jsonl
+        - name: TL_NPM_REGISTRY_URL
+          value: $(params.TL_NPM_REGISTRY_URL)
+        - name: TASK_BUILD_NPM_PACKAGE_BUNDLE
+          value: $(params.TASK_BUILD_NPM_PACKAGE_BUNDLE)
+        - name: TASK_ASSESS_NPM_COMPLIANCE_BUNDLE
+          value: $(params.TASK_ASSESS_NPM_COMPLIANCE_BUNDLE)
       command:
         - collect-npm-package-outputs
       computeResources:

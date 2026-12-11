@@ -27,6 +27,9 @@ bash "${ROOT}/test_assess_npm_compliance.sh"
 bash "${ROOT}/test_generate_npm_sbom.sh"
 bash "${ROOT}/test_generate_npm_cdx.sh"
 bash "${ROOT}/test_reattach_npm_cdx.sh"
+bash "${ROOT}/test_dual_registry_proxy.sh"
+bash "${ROOT}/test_enqueue_dead_letter.sh"
+bash "${ROOT}/test_record_factory_resolve.sh"
 
 # Dual Node helpers only exist in the built image (or when wrappers were installed).
 if [[ -x /opt/nodejs/22/bin/node ]]; then

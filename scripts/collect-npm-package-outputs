@@ -28,4 +28,12 @@ while IFS= read -r pkg; do
     collect-npm-artifacts "${out}" "${ARTIFACT_ROOT}"
 done < "${BUILT_LIST}"
 
+# Dual-registry resolve log → *.factory-resolve.json next to each .tgz (same
+# OCI layer as assess compliance sidecars). Soft-skip when proxy was off.
+if command -v record-npm-factory-resolve >/dev/null 2>&1; then
+    record-npm-factory-resolve || true
+elif [[ -x "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/record-npm-factory-resolve" ]]; then
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/record-npm-factory-resolve" || true
+fi
+
 echo "[collect-npm-package-outputs] Collected under ${ARTIFACT_ROOT}"

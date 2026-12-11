@@ -68,6 +68,13 @@ spec:
         pipelines must pass lightwell-pulp-read-secret (or equivalent).
       type: string
       default: does-not-exist
+    - name: PRIORITY_GIT_AUTH_SECRET_NAME
+      description: >-
+        basic-auth Secret (username=oauth2, password=token) with write access to
+        npm-onboarding-priority. On release, assess flushes missing_gaps into
+        dependency-closure. Default does-not-exist skips mount.
+      type: string
+      default: does-not-exist
     - name: IMAGE_EXPIRES_AFTER
       description: >-
         Delete image tag after specified time. Empty means keep the tag.
@@ -119,6 +126,10 @@ spec:
     - name: pulp-secret
       secret:
         secretName: $(params.PULP_READ_SECRET_NAME)
+        optional: true
+    - name: priority-git-auth
+      secret:
+        secretName: $(params.PRIORITY_GIT_AUTH_SECRET_NAME)
         optional: true
     - name: workdir
       emptyDir: {}
@@ -245,6 +256,9 @@ spec:
         - mountPath: /mnt/pulp-secret
           name: pulp-secret
           readOnly: true
+        - mountPath: /mnt/priority-git-auth
+          name: priority-git-auth
+          readOnly: true
       # PACKAGES via args → "$@" (avoids bash word-splitting of Tekton array expansion).
       # Network required: TL registry metadata (optional basic auth from pulp-secret).
       script: |
@@ -257,6 +271,9 @@ spec:
           if [[ -f /mnt/pulp-secret/SERVICE_ACCOUNT_PASSWORD ]]; then
             export SERVICE_ACCOUNT_PASSWORD="$(cat /mnt/pulp-secret/SERVICE_ACCOUNT_PASSWORD)"
           fi
+        fi
+        if [[ -f /mnt/priority-git-auth/password ]]; then
+          export GITLAB_TOKEN="$(cat /mnt/priority-git-auth/password)"
         fi
         assess-npm-compliance \
           "$(params.WORKDIR_ROOT)/artifact" \

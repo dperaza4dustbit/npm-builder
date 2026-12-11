@@ -361,3 +361,11 @@ for m in "${ORDERED_MANIFESTS[@]}"; do
 done
 
 echo "[assess-npm-compliance] wrote ${wrote} compliance sidecar(s) via ${TL_NPM_REGISTRY_URL}"
+
+# Release builds: enqueue L1 missing_gaps into dependency-closure (soft-fail).
+if command -v flush-npm-priority-queue >/dev/null 2>&1; then
+    flush-npm-priority-queue --artifact-dir "${ARTIFACT_DIR}" || true
+elif [[ -x "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/flush-npm-priority-queue" ]]; then
+    "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/flush-npm-priority-queue" \
+        --artifact-dir "${ARTIFACT_DIR}" || true
+fi

@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Write factory-resolve sidecars from the dual-registry proxy resolve log.
+# Sidecars sit next to package .tgz files in ARTIFACT_ROOT (same OCI layer as
+# assess *.tl-compliance.json). No Pulp labels.
+#
+# Usage: record-npm-factory-resolve
+# Env:
+#   PROXY_MISS_LOG / PROXY_RESOLVE_LOG  JSONL from dual-registry-proxy
+#   ARTIFACT_ROOT                       Collected .tgz directory
+#   BUILDER_IMAGE                       Optional builder image pin
+#   TASK_BUILD_NPM_PACKAGE_BUNDLE       Optional Tekton task bundle pin
+#   TASK_ASSESS_NPM_COMPLIANCE_BUNDLE   Optional assess task bundle pin
+#   LIGHTWELL_REGISTRY_URL / TL_NPM_REGISTRY_URL
+#   UPSTREAM_REGISTRY_URL
+set -euo pipefail
+
+# shellcheck source=npm-workdir-load.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/npm-workdir-load.sh"
+
+RESOLVE_LOG="${PROXY_RESOLVE_LOG:-${PROXY_MISS_LOG:-/tmp/npm-proxy-misses.jsonl}}"
+ARTIFACT_ROOT="${ARTIFACT_ROOT:-${WORKDIR_ROOT}/artifact}"
+
+if [[ ! -d "${ARTIFACT_ROOT}" ]]; then
+    echo "[record-npm-factory-resolve] skip (no ARTIFACT_ROOT ${ARTIFACT_ROOT})" >&2
+    exit 0
+fi
+
+if [[ ! -f "${RESOLVE_LOG}" ]]; then
+    echo "[record-npm-factory-resolve] skip (no resolve log ${RESOLVE_LOG})" >&2
+    exit 0
+fi
+
+TGZS=()
+while IFS= read -r _tgz; do
+    [[ -n "${_tgz}" ]] && TGZS+=("${_tgz}")
+done < <(find "${ARTIFACT_ROOT}" -type f -name '*.tgz' | sort || true)
+if [[ ${#TGZS[@]} -eq 0 ]]; then
+    echo "[record-npm-factory-resolve] skip (no .tgz under ${ARTIFACT_ROOT})" >&2
+    exit 0
+fi
+
+python3 - "${RESOLVE_LOG}" \
+    "${BUILDER_IMAGE:-}" \
+    "${TASK_BUILD_NPM_PACKAGE_BUNDLE:-}" \
+    "${TASK_ASSESS_NPM_COMPLIANCE_BUNDLE:-}" \
+    "${LIGHTWELL_REGISTRY_URL:-${TL_NPM_REGISTRY_URL:-}}" \
+    "${UPSTREAM_REGISTRY_URL:-https://registry.npmjs.org}" \
+    "${TGZS[@]}" <<'PY'
+import json, sys
+from pathlib import Path
+
+resolve_log = Path(sys.argv[1])
+builder_image = sys.argv[2] or None
+build_bundle = sys.argv[3] or None
+assess_bundle = sys.argv[4] or None
+lightwell = (sys.argv[5] or "").rstrip("/") or None
+upstream = (sys.argv[6] or "https://registry.npmjs.org").rstrip("/")
+tgzs = [Path(p) for p in sys.argv[7:]]
+
+resolutions = []
+seen = set()
+with resolve_log.open(encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        key = (
+            obj.get("kind"),
+            obj.get("name"),
+            obj.get("version"),
+            obj.get("source"),
+            obj.get("path"),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        resolutions.append(obj)
+
+task_bundles = {}
+if build_bundle:
+    task_bundles["build_npm_package"] = build_bundle
+if assess_bundle:
+    task_bundles["assess_npm_compliance"] = assess_bundle
+
+doc = {
+    "schema_version": 1,
+    "kind": "lightwell.npm.factory-resolve",
+    "builder_image": builder_image,
+    "task_bundles": task_bundles or None,
+    "lightwell_registry": lightwell,
+    "upstream_registry": upstream,
+    "resolutions": resolutions,
+}
+
+for tgz in tgzs:
+    base = tgz.name[: -len(".tgz")] if tgz.name.endswith(".tgz") else tgz.stem
+    out = tgz.with_name(base + ".factory-resolve.json")
+    out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    print(f"[record-npm-factory-resolve] wrote {out}", file=sys.stderr)
+PY

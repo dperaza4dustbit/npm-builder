@@ -18,6 +18,14 @@ Environment:
   WORK_ROOT      Writable build scratch (default: ${WORKDIR_ROOT}/work)
   OUTPUT_ROOT    Factory tarball output (default: ${WORKDIR_ROOT}/output)
   GIT_AUTH_PATH  Optional Tekton git-auth workspace (credentials for private clones)
+  DUAL_REGISTRY_PROXY=1
+                 Prefer Lightwell validated registry via local dumb proxy
+  TL_NPM_REGISTRY_URL / LIGHTWELL_REGISTRY_URL
+                 Validated registry base (with SERVICE_ACCOUNT_* basic auth)
+  LIGHTWELL_BUILD_INTENT
+                 release → flush proxy misses via hack/npm_priority.py;
+                 on package build failure, enqueue that PURL to dead-letter
+  GITLAB_TOKEN   Write token for npm_priority.py enqueue (release only)
 EOF
 }
 
@@ -36,6 +44,21 @@ _configure_git_auth_lib() {
 # shellcheck source=lib/configure-git-auth.sh
 source "$(_configure_git_auth_lib)"
 
+_dual_registry_proxy_lib() {
+    local here
+    here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    if [[ -f "${here}/lib/dual-registry-proxy.sh" ]]; then
+        echo "${here}/lib/dual-registry-proxy.sh"
+    elif [[ -f "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/dual-registry-proxy.sh" ]]; then
+        echo "${NPM_BUILDER_LIB:-/usr/local/lib/npm-builder}/dual-registry-proxy.sh"
+    else
+        echo "dual-registry-proxy.sh not found" >&2
+        return 1
+    fi
+}
+# shellcheck source=lib/dual-registry-proxy.sh
+source "$(_dual_registry_proxy_lib)"
+
 # shellcheck source=npm-workdir-load.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/npm-workdir-load.sh"
 
@@ -49,6 +72,20 @@ if [[ $# -lt 1 ]]; then
     usage >&2
     exit 1
 fi
+
+# Prefer validated registry for installs when enabled (Konflux release builds).
+# Misses are logged; flush-npm-priority-queue enqueues on release only.
+_cleanup_dual_registry_proxy() {
+    stop_dual_registry_proxy || true
+    if command -v flush-npm-priority-queue >/dev/null 2>&1; then
+        flush-npm-priority-queue --miss-log "${PROXY_MISS_LOG:-/tmp/npm-proxy-misses.jsonl}" || true
+    elif [[ -x "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/flush-npm-priority-queue" ]]; then
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/flush-npm-priority-queue" \
+            --miss-log "${PROXY_MISS_LOG:-/tmp/npm-proxy-misses.jsonl}" || true
+    fi
+}
+trap _cleanup_dual_registry_proxy EXIT
+start_dual_registry_proxy
 
 # SCRATCH rewrites manifests under SOURCE_ROOT. After Trusted Artifact extract the
 # tree is often root-owned; the task's fix-source-permissions step (runAsUser 0)
@@ -70,19 +107,37 @@ fi
 
 apply-publish-version-override "$@"
 
+_enqueue_dead_letter_on_release_fail() {
+    local manifest="$1"
+    local pkg="$2"
+    if command -v enqueue-npm-priority-dead-letter >/dev/null 2>&1; then
+        enqueue-npm-priority-dead-letter --manifest "${manifest}" --pkg-dir "${pkg}" || true
+    elif [[ -x "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/enqueue-npm-priority-dead-letter" ]]; then
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/enqueue-npm-priority-dead-letter" \
+            --manifest "${manifest}" --pkg-dir "${pkg}" || true
+    fi
+}
+
 for pkg in "$@"; do
+    pkg="${pkg#/}"
     manifest="${SOURCE_ROOT}/${pkg}/manifest.json"
     if [[ ! -f "${manifest}" ]]; then
         echo "Missing manifest: ${manifest}" >&2
         exit 1
     fi
     echo "[build-npm-packages] ${pkg}"
-    WORK_DIR="${WORK_ROOT}/${pkg}" \
-    OUT_DIR="${OUTPUT_ROOT}/${pkg}" \
-    PACKAGE_DIR="${SOURCE_ROOT}/${pkg}" \
-    MANIFEST_PATH="${manifest}" \
-    build-npm-package --manifest "${manifest}"
-    echo "${pkg}" >> "${BUILT_LIST}"
+    if WORK_DIR="${WORK_ROOT}/${pkg}" \
+        OUT_DIR="${OUTPUT_ROOT}/${pkg}" \
+        PACKAGE_DIR="${SOURCE_ROOT}/${pkg}" \
+        MANIFEST_PATH="${manifest}" \
+        build-npm-package --manifest "${manifest}"; then
+        echo "${pkg}" >> "${BUILT_LIST}"
+    else
+        rc=$?
+        echo "[build-npm-packages] ERROR: ${pkg} failed (exit ${rc})" >&2
+        _enqueue_dead_letter_on_release_fail "${manifest}" "${pkg}"
+        exit "${rc}"
+    fi
 done
 
 echo "[build-npm-packages] Done"
