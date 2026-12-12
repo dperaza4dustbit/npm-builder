@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# enqueue-npm-priority-dead-letter: release-only, delegates to npm_priority.py.
+# enqueue-npm-priority-dead-letter: release enqueue / scratch dry-run.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,9 +18,13 @@ cat > "${tmp}/packages/left-pad/1.2.3/manifest.json" <<'EOF'
 {"name": "left-pad", "version": "1.2.3", "stream": "validated"}
 EOF
 
-LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy SOURCE_ROOT="${tmp}" \
-    bash "${SCRIPT}" --manifest "${tmp}/packages/left-pad/1.2.3/manifest.json" >/dev/null
-ok "skips scratch"
+# Scratch without token soft-fails (dry-run still needs CLI).
+if LIGHTWELL_BUILD_INTENT=scratch SOURCE_ROOT="${tmp}" \
+    bash "${SCRIPT}" --manifest "${tmp}/packages/left-pad/1.2.3/manifest.json" >/dev/null; then
+    ok "scratch soft-fails without GITLAB_TOKEN"
+else
+    bad "scratch should soft-fail without token"
+fi
 
 LIGHTWELL_BUILD_INTENT=release DEAD_LETTER_ON_FAILURE=false GITLAB_TOKEN=dummy \
     SOURCE_ROOT="${tmp}" \
@@ -56,10 +60,26 @@ if SOURCE_ROOT="${tmp}" LIGHTWELL_BUILD_INTENT=release DEAD_LETTER_ON_FAILURE=tr
     && grep -q 'pkg:npm/left-pad@1.2.3' "${tmp}/dead.args" \
     && grep -q 'factory-release-failed' "${tmp}/dead.args" \
     && grep -q 'pipelinerun=pr-js-123' "${tmp}/dead.args" \
-    && grep -q 'https://example.test/pr/9' "${tmp}/dead.args"; then
+    && grep -q 'https://example.test/pr/9' "${tmp}/dead.args" \
+    && ! grep -q -- '--dry-run' "${tmp}/dead.args"; then
     ok "final-attempt release failure enqueues dead-letter via npm_priority.py"
 else
     bad "dead-letter enqueue wiring"
+    cat "${tmp}/dead.args" 2>/dev/null || true
+fi
+
+rm -f "${tmp}/dead.args"
+if SOURCE_ROOT="${tmp}" LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
+    bash "${SCRIPT}" \
+        --manifest "${tmp}/packages/left-pad/1.2.3/manifest.json" \
+        --pkg-dir packages/left-pad/1.2.3 >/dev/null \
+    && grep -q 'dead-letter' "${tmp}/dead.args" \
+    && grep -q 'pkg:npm/left-pad@1.2.3' "${tmp}/dead.args" \
+    && grep -q -- '--dry-run' "${tmp}/dead.args" \
+    && grep -q 'factory-scratch-dry-run' "${tmp}/dead.args"; then
+    ok "scratch dead-letter dry-runs without DEAD_LETTER_ON_FAILURE"
+else
+    bad "scratch dead-letter should dry-run"
     cat "${tmp}/dead.args" 2>/dev/null || true
 fi
 

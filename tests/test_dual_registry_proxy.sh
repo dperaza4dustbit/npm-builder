@@ -69,10 +69,12 @@ cat > "${miss}" <<'EOF'
 {"ts":"t","kind":"tarball","name":"typescript","version":"4.9.5","path":"/typescript/-/typescript-4.9.5.tgz"}
 EOF
 
-# Scratch must no-op without contacting git / npm_priority.py.
-LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
-    bash "${FLUSH}" --miss-log "${miss}" >/dev/null
-ok "flush skips scratch"
+# Scratch without token soft-fails (dry-run still needs GITLAB_TOKEN for CLI).
+if LIGHTWELL_BUILD_INTENT=scratch bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
+    ok "scratch flush soft-fails without GITLAB_TOKEN"
+else
+    bad "scratch flush should soft-fail without token"
+fi
 
 # Release without token soft-fails (exit 0).
 if LIGHTWELL_BUILD_INTENT=release bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
@@ -90,10 +92,8 @@ cat > "${sidecar_dir}/pkg.tl-compliance.json" <<'EOF'
   ]
 }
 EOF
-LIGHTWELL_BUILD_INTENT=scratch bash "${FLUSH}" --artifact-dir "${sidecar_dir}" >/dev/null
-ok "assess flush skips scratch"
 
-# Release with a stub npm_priority.py must invoke enqueue (not raw git).
+# Stub npm_priority.py: release enqueue + scratch dry-run both invoke it.
 fake_src="${tmp}/calunga"
 mkdir -p "${fake_src}/hack" "${fake_src}/packages"
 cat > "${fake_src}/hack/npm_priority.py" <<'PY'
@@ -110,10 +110,34 @@ if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=release GITLAB_TOKEN=dummy \
     bash "${FLUSH}" --miss-log "${miss}" >/dev/null \
     && grep -q 'enqueue' "${fake_src}/enqueue.args" \
     && grep -q 'factory-toolchain' "${fake_src}/enqueue.args" \
-    && grep -q 'factory-flush' "${fake_src}/enqueue.args"; then
+    && grep -q 'factory-flush' "${fake_src}/enqueue.args" \
+    && ! grep -q -- '--dry-run' "${fake_src}/enqueue.args"; then
     ok "flush delegates to SOURCE_ROOT/hack/npm_priority.py"
 else
     bad "flush should call npm_priority.py enqueue"
+    cat "${fake_src}/enqueue.args" 2>/dev/null || true
+fi
+
+rm -f "${fake_src}/enqueue.args"
+if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
+    bash "${FLUSH}" --miss-log "${miss}" >/dev/null \
+    && grep -q 'enqueue' "${fake_src}/enqueue.args" \
+    && grep -q 'factory-toolchain' "${fake_src}/enqueue.args" \
+    && grep -q -- '--dry-run' "${fake_src}/enqueue.args"; then
+    ok "scratch flush dry-runs via npm_priority.py --dry-run"
+else
+    bad "scratch flush should pass --dry-run"
+    cat "${fake_src}/enqueue.args" 2>/dev/null || true
+fi
+
+rm -f "${fake_src}/enqueue.args"
+if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
+    bash "${FLUSH}" --artifact-dir "${sidecar_dir}" >/dev/null \
+    && grep -q 'dependency-closure' "${fake_src}/enqueue.args" \
+    && grep -q -- '--dry-run' "${fake_src}/enqueue.args"; then
+    ok "scratch assess flush dry-runs dependency-closure"
+else
+    bad "scratch assess flush should dry-run dependency-closure"
     cat "${fake_src}/enqueue.args" 2>/dev/null || true
 fi
 

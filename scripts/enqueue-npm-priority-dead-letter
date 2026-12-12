@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
-# Enqueue a package PURL to the dead-letter lane after a release factory build
-# failure. Soft-fails (exit 0) by default so enqueue problems never mask the
-# original build exit code. Uses SOURCE_ROOT/hack/npm_priority.py like flush.
+# Enqueue a package PURL to the dead-letter lane after a factory build failure.
+# Soft-fails (exit 0) by default so enqueue problems never mask the original
+# build exit code. Uses SOURCE_ROOT/hack/npm_priority.py like flush.
+#
+# Intent:
+#   release + DEAD_LETTER_ON_FAILURE → real enqueue (push)
+#   scratch → --dry-run (exercises token clone/fetch; no push; does not require
+#             DEAD_LETTER_ON_FAILURE so Scratch failures still smoke the path)
 set -euo pipefail
 
 usage() {
@@ -12,9 +17,9 @@ Reads name/version from the recipe manifest and enqueues pkg:npm/name@version
 to dead-letter via npm_priority.py.
 
 Environment:
-  LIGHTWELL_BUILD_INTENT   Must be "release" (scratch skips)
-  DEAD_LETTER_ON_FAILURE   Must be "true"/"1" (LKO sets on final retry only)
-  GITLAB_TOKEN             Write token for npm_priority.py
+  LIGHTWELL_BUILD_INTENT   release = enqueue; scratch = dry-run; else skip
+  DEAD_LETTER_ON_FAILURE   Required for release enqueue ("true"/"1"; LKO final retry)
+  GITLAB_TOKEN             Token for npm_priority.py
   SOURCE_ROOT              calunga-javascript checkout
   DEAD_LETTER_NOTE         Optional extra note text (PR / PipelineRun URL)
   COMMIT_SHA / REVISION    Optional commit identity for the note
@@ -70,16 +75,25 @@ NPM_PRIORITY_SCRIPT_TAG=enqueue-npm-priority-dead-letter
 source "$(_npm_priority_common)"
 soft_fail() { npm_priority_soft_fail "$@"; }
 
-if [[ "${LIGHTWELL_BUILD_INTENT:-}" != "release" ]]; then
-    echo "[enqueue-npm-priority-dead-letter] skip (intent=${LIGHTWELL_BUILD_INTENT:-unset})" >&2
-    exit 0
-fi
-
-case "${DEAD_LETTER_ON_FAILURE:-false}" in
-    true | True | TRUE | 1) ;;
-    *)
-        echo "[enqueue-npm-priority-dead-letter] skip (DEAD_LETTER_ON_FAILURE=${DEAD_LETTER_ON_FAILURE:-unset}; want true on final attempt)" >&2
+ENQUEUE_MODE="$(npm_priority_enqueue_mode)"
+case "${ENQUEUE_MODE}" in
+    skip)
+        echo "[enqueue-npm-priority-dead-letter] skip (intent=${LIGHTWELL_BUILD_INTENT:-unset})" >&2
         exit 0
+        ;;
+    dry-run)
+        echo "[enqueue-npm-priority-dead-letter] scratch dry-run (no push)" >&2
+        DRY_RUN_ARGS=(--dry-run)
+        ;;
+    enqueue)
+        DRY_RUN_ARGS=()
+        case "${DEAD_LETTER_ON_FAILURE:-false}" in
+            true | True | TRUE | 1) ;;
+            *)
+                echo "[enqueue-npm-priority-dead-letter] skip (DEAD_LETTER_ON_FAILURE=${DEAD_LETTER_ON_FAILURE:-unset}; want true on final attempt)" >&2
+                exit 0
+                ;;
+        esac
         ;;
 esac
 
@@ -102,6 +116,9 @@ PY
 )" || soft_fail "could not read name/version from ${MANIFEST}"
 
 note_parts=("factory-release-failed")
+if [[ "${ENQUEUE_MODE}" == "dry-run" ]]; then
+    note_parts=("factory-scratch-dry-run")
+fi
 if [[ -n "${PKG_DIR}" ]]; then
     note_parts+=("pkg=${PKG_DIR}")
 fi
@@ -128,14 +145,15 @@ if [[ -n "${DEAD_LETTER_NOTE:-}" ]]; then
 fi
 note="$(IFS='; '; echo "${note_parts[*]}")"
 
-echo "[enqueue-npm-priority-dead-letter] enqueue ${purl} → dead-letter" >&2
+echo "[enqueue-npm-priority-dead-letter] ${ENQUEUE_MODE} ${purl} → dead-letter" >&2
 if ! "${python}" "${PRIORITY_PY}" enqueue \
     --lane dead-letter \
     --purl "${purl}" \
     --source factory-release-failed \
     --note "${note}" \
-    --packages-dir "${PACKAGES_DIR}"; then
+    --packages-dir "${PACKAGES_DIR}" \
+    "${DRY_RUN_ARGS[@]}"; then
     soft_fail "npm_priority.py enqueue failed for ${purl}"
 fi
 
-echo "[enqueue-npm-priority-dead-letter] done" >&2
+echo "[enqueue-npm-priority-dead-letter] done (${ENQUEUE_MODE})" >&2

@@ -31,6 +31,8 @@ bash "${ROOT}/test_dual_registry_proxy.sh"
 bash "${ROOT}/test_enqueue_dead_letter.sh"
 bash "${ROOT}/test_record_factory_resolve.sh"
 
+bash "${ROOT}/test_cmake_present.sh"
+
 # Dual Node helpers only exist in the built image (or when wrappers were installed).
 if [[ -x /opt/nodejs/22/bin/node ]]; then
     # Prefer image copy of select-builder-node when present.
