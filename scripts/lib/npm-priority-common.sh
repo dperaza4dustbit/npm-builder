@@ -39,3 +39,16 @@ npm_priority_require_cli() {
         npm_priority_soft_fail "missing packages dir ${PACKAGES_DIR}"
     fi
 }
+
+# Resolve enqueue mode from LIGHTWELL_BUILD_INTENT.
+# Prints: "enqueue" | "dry-run" | "skip"
+#   release → real enqueue (push)
+#   scratch → dry-run (clone/fetch + would-enqueue logs; no push)
+#   other/unset → skip
+npm_priority_enqueue_mode() {
+    case "${LIGHTWELL_BUILD_INTENT:-}" in
+        release) echo enqueue ;;
+        scratch) echo dry-run ;;
+        *) echo skip ;;
+    esac
+}

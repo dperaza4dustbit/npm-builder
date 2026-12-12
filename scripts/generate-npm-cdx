@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Write a CycloneDX SBOM for each packed npm tarball and record it under CDX_ROOT.
+# Write a CycloneDX SBOM for each main-package tarball and record it under CDX_ROOT.
 #
 # Validated builds record the upstream ancestor and an empty patch list.
 # Remediated and novel builds read Lightwell-Fix trailers from the source tip
 # named by the recipe manifest. A remediated build with no CVE trailer fails.
 # The SPDX document already embedded in the tarball must name the same package
 # and carry a matching purl base (qualifiers stripped).
+#
+# CDX subjects are main packages only (packed name == manifest.name). Tier B/C
+# also ship @lightwell/* platform tarballs with SPDX for artifact identity;
+# those are not CycloneDX subjects (OSV/VEX key off the main product PURL;
+# Tier C platform packages have no community ancestor).
 #
 # Tarball matching is by package name only (packed version may differ from the
 # recipe when LIGHTWELL_SCRATCH_PUBLISH_VERSION rewrites it). That is safe
@@ -291,9 +296,26 @@ while IFS= read -r pkg; do
     fi
 done < "${BUILT_LIST}"
 
-tgz_count="$(find "${ARTIFACT_ROOT}" -type f -name '*.tgz' | wc -l | tr -d ' ')"
-if [[ "${written}" -ne "${tgz_count}" ]]; then
-    echo "[generate-npm-cdx] ERROR: wrote ${written} CycloneDX document(s) for ${tgz_count} tarball(s)" >&2
+# Count only main-package tarballs (name matches a built manifest). Platform
+# @lightwell/* siblings are expected SPDX-only extras and must not fail the run.
+main_names="$(
+    while IFS= read -r pkg; do
+        [[ -n "${pkg}" ]] || continue
+        jq -r '.name // empty' "${SOURCE_ROOT}/${pkg}/manifest.json"
+    done < "${BUILT_LIST}" | awk 'NF' | LC_ALL=C sort -u
+)"
+main_tgz_count=0
+while IFS= read -r tgz; do
+    [[ -n "${tgz}" ]] || continue
+    packed_name="$(tar -xOf "${tgz}" package/package.json 2>/dev/null | jq -r '.name // empty' || true)"
+    [[ -n "${packed_name}" ]] || continue
+    if printf '%s\n' "${main_names}" | grep -Fxq -- "${packed_name}"; then
+        main_tgz_count=$((main_tgz_count + 1))
+    fi
+done < <(find "${ARTIFACT_ROOT}" -type f -name '*.tgz' | LC_ALL=C sort)
+
+if [[ "${written}" -ne "${main_tgz_count}" ]]; then
+    echo "[generate-npm-cdx] ERROR: wrote ${written} CycloneDX document(s) for ${main_tgz_count} main-package tarball(s)" >&2
     exit 1
 fi
 chmod -R a+rX "${CDX_ROOT}"

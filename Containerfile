@@ -10,7 +10,7 @@ FROM ${SYFT_IMAGE} AS syft-bin
 FROM ${BASEIMAGE} AS tools
 
 LABEL maintainer="Red Hat Trusted Libraries"
-LABEL io.k8s.description="npm TL factory builder (Node 20+22, Go, Rust, glibc)"
+LABEL io.k8s.description="npm TL factory builder (Node 20+22, Go, Rust, cmake, glibc)"
 LABEL org.opencontainers.image.source="https://github.com/calungaproject/plumbing"
 
 ENV LC_ALL=en_US.UTF-8 \
@@ -42,6 +42,7 @@ RUN dnf -y module enable nodejs:20 && \
         grep \
         patch \
         make \
+        cmake \
         gcc \
         gcc-c++ \
         pkg-config \

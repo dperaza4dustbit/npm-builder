@@ -23,9 +23,10 @@ Environment:
   TL_NPM_REGISTRY_URL / LIGHTWELL_REGISTRY_URL
                  Validated registry base (with SERVICE_ACCOUNT_* basic auth)
   LIGHTWELL_BUILD_INTENT
-                 release → flush proxy misses via hack/npm_priority.py;
-                 on package build failure, enqueue that PURL to dead-letter
-  GITLAB_TOKEN   Write token for npm_priority.py enqueue (release only)
+                 release → flush proxy misses / dead-letter via npm_priority.py;
+                 scratch → same paths with --dry-run (token clone/fetch only);
+                 on package build failure, dead-letter (release push / scratch dry-run)
+  GITLAB_TOKEN   Token for npm_priority.py (release push; scratch dry-run fetch)
 EOF
 }
 
@@ -73,8 +74,8 @@ if [[ $# -lt 1 ]]; then
     exit 1
 fi
 
-# Prefer validated registry for installs when enabled (Konflux release builds).
-# Misses are logged; flush-npm-priority-queue enqueues on release only.
+# Prefer validated registry for installs when enabled (Konflux builds).
+# Misses are logged; flush-npm-priority-queue enqueues on release, dry-runs on scratch.
 _cleanup_dual_registry_proxy() {
     stop_dual_registry_proxy || true
     if command -v flush-npm-priority-queue >/dev/null 2>&1; then

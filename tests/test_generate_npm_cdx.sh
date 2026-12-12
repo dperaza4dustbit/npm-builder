@@ -416,6 +416,36 @@ else
 fi
 rm -rf "${work}"
 
+# --- Tier B/C: main + @lightwell platform tarball → CDX for main only ---
+work="$(mktemp -d)"
+mkdir -p "${work}/source/packages/esbuild/0.28.1" "${work}/artifact/@lightwell"
+jq -n '{
+  name: "esbuild",
+  version: "0.28.1",
+  stream: "validated",
+  native_tier: "B",
+  upstream: {version: "0.28.1"},
+  source: {url: "https://example.test/esbuild.git", ref: "v0.28.1"}
+}' > "${work}/source/packages/esbuild/0.28.1/manifest.json"
+make_tarball "${work}/artifact/esbuild-0.28.1-lwci.0.tgz" esbuild "0.28.1-lwci.0" \
+    "pkg:npm/esbuild@0.28.1-lwci.0" '"MIT"'
+make_tarball "${work}/artifact/@lightwell/esbuild-linux-x64-0.28.1-lwci.0.tgz" \
+    "@lightwell/esbuild-linux-x64" "0.28.1-lwci.0" \
+    "pkg:npm/%40lightwell/esbuild-linux-x64@0.28.1-lwci.0" '"MIT"'
+printf '%s\n' "packages/esbuild/0.28.1" > "${work}/built.txt"
+if run_case "${work}"; then
+    cdx_count="$(find "${work}/cdx" -name '*.bom.json' | wc -l | tr -d ' ')"
+    [[ "${cdx_count}" == "1" ]] || die "expected 1 CDX for main, got ${cdx_count}"
+    name="$(jq -r '.components[0].name' "${work}/cdx/"*.bom.json)"
+    version="$(jq -r '.components[0].version' "${work}/cdx/"*.bom.json)"
+    [[ "${name}" == "esbuild" && "${version}" == "0.28.1-lwci.0" ]] \
+        || die "platform sibling stole CDX subject ${name}@${version}"
+    pass "Tier B/C platform tarball does not require a CycloneDX document"
+else
+    die "Tier B/C main+platform generate-npm-cdx failed"
+fi
+rm -rf "${work}"
+
 if [[ "${fail}" -ne 0 ]]; then
     echo "generate-npm-cdx tests failed" >&2
     exit 1

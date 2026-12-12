@@ -19,6 +19,7 @@ downloads from `static.rust-lang.org`.
 | **SBOM** | **Syft** from `registry.redhat.io/rh-syft-tech-preview/syft-rhel9` (digest-pinned via `SYFT_IMAGE`, same as [tssc-dev-multi-ci](https://github.com/redhat-appstudio/tssc-dev-multi-ci/blob/main/Dockerfile)) | SPDX JSON → `package/sboms/redhat.spdx.json` (same name as Python wheels) |
 | **Rust** | AppStream **`rust-toolset`** module | **exact RPM VR** in [`rust-toolset.lock`](./rust-toolset.lock) |
 | node-gyp deps | `python3`, `openssl-devel`, stock `make`, etc. | stock gcc remains installed; **`CC`/`CXX`** point at toolset |
+| **cmake** | AppStream `cmake` | needed by mimalloc / `libmimalloc-sys*` when building Rust NAPI packages (rollup, `@swc/core`, oxc, …) |
 
 ### Rust pinning (RHEL 8)
 
