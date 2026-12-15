@@ -24,6 +24,8 @@ Environment:
   PROXY_MISS_LOG           JSONL from dual-registry-proxy
   PROXY_ENQUEUE_ALLOWLIST  Optional file: one package name per line (filter)
   FLUSH_PRIORITY_STRICT=1  Exit non-zero on enqueue failure
+  FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1
+                           Required to run (dependency enqueue paused by default)
   NPM_BUILDER_PYTHON       Override python for npm_priority.py (default: 3.9)
 EOF
 }
@@ -70,6 +72,13 @@ NPM_PRIORITY_SCRIPT_TAG=flush-npm-priority-queue
 # shellcheck source=lib/npm-priority-common.sh
 source "$(_npm_priority_common)"
 soft_fail() { npm_priority_soft_fail "$@"; }
+
+# Default off. LKO/task sets FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 to enqueue
+# proxy misses / assess gaps. Dead-letter is enqueue-npm-priority-dead-letter.
+if [[ "${FLUSH_NPM_PRIORITY_QUEUE_ALLOW:-0}" != "1" ]]; then
+    echo "[flush-npm-priority-queue] skip (FLUSH_NPM_PRIORITY_QUEUE_ALLOW=${FLUSH_NPM_PRIORITY_QUEUE_ALLOW:-0})" >&2
+    exit 0
+fi
 
 ENQUEUE_MODE="$(npm_priority_enqueue_mode)"
 case "${ENQUEUE_MODE}" in

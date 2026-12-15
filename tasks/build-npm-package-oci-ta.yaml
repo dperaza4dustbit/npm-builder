@@ -79,7 +79,7 @@ spec:
       description: >-
         scratch or release. A publish-version override is refused unless this
         is scratch. release is the fail-closed default for RPA targets.
-        release also enables priority-queue flush of dual-registry proxy misses.
+        release enables dead-letter enqueue on failure (final retry).
       type: string
       default: "release"
     - name: DEAD_LETTER_ON_FAILURE
@@ -99,6 +99,13 @@ spec:
       description: >-
         When "1", prefer TL_NPM_REGISTRY_URL via the in-image dumb proxy for
         npm/yarn/pnpm installs. Requires PULP_READ_SECRET_NAME credentials.
+        Default "0" (off).
+      type: string
+      default: "0"
+    - name: FLUSH_NPM_PRIORITY_QUEUE_ALLOW
+      description: >-
+        When "1", flush proxy misses / assess gaps into npm-onboarding-priority.
+        Default "0" (off). Dead-letter enqueue is controlled separately.
       type: string
       default: "0"
     - name: PULP_READ_SECRET_NAME
@@ -214,6 +221,8 @@ spec:
           value: $(params.PUBLISH_TO_PULP)
         - name: DUAL_REGISTRY_PROXY
           value: $(params.DUAL_REGISTRY_PROXY)
+        - name: FLUSH_NPM_PRIORITY_QUEUE_ALLOW
+          value: $(params.FLUSH_NPM_PRIORITY_QUEUE_ALLOW)
         - name: TL_NPM_REGISTRY_URL
           value: $(params.TL_NPM_REGISTRY_URL)
         - name: LIGHTWELL_REGISTRY_URL
