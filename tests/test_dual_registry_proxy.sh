@@ -69,15 +69,26 @@ cat > "${miss}" <<'EOF'
 {"ts":"t","kind":"tarball","name":"typescript","version":"4.9.5","path":"/typescript/-/typescript-4.9.5.tgz"}
 EOF
 
-# Scratch without token soft-fails (dry-run still needs GITLAB_TOKEN for CLI).
-if LIGHTWELL_BUILD_INTENT=scratch bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
+# Default: flush off when FLUSH_NPM_PRIORITY_QUEUE_ALLOW unset/0.
+flush_out="$(LIGHTWELL_BUILD_INTENT=release bash "${FLUSH}" --miss-log "${miss}" 2>&1)" || true
+if echo "${flush_out}" | grep -q 'FLUSH_NPM_PRIORITY_QUEUE_ALLOW=0'; then
+    ok "flush skipped by default (FLUSH_NPM_PRIORITY_QUEUE_ALLOW=0)"
+else
+    bad "flush should skip when ALLOW unset/0"
+    echo "${flush_out}" >&2
+fi
+
+# With ALLOW: scratch without token soft-fails (dry-run still needs GITLAB_TOKEN).
+if FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 LIGHTWELL_BUILD_INTENT=scratch \
+    bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
     ok "scratch flush soft-fails without GITLAB_TOKEN"
 else
     bad "scratch flush should soft-fail without token"
 fi
 
-# Release without token soft-fails (exit 0).
-if LIGHTWELL_BUILD_INTENT=release bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
+# With ALLOW: release without token soft-fails (exit 0).
+if FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 LIGHTWELL_BUILD_INTENT=release \
+    bash "${FLUSH}" --miss-log "${miss}" >/dev/null; then
     ok "flush soft-fails without GITLAB_TOKEN"
 else
     bad "flush should soft-fail without token"
@@ -106,7 +117,8 @@ Path(sys.argv[0]).resolve().parent.parent.joinpath("enqueue.args").write_text(
 print("stub-enqueued")
 PY
 chmod +x "${fake_src}/hack/npm_priority.py"
-if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=release GITLAB_TOKEN=dummy \
+if FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 SOURCE_ROOT="${fake_src}" \
+    LIGHTWELL_BUILD_INTENT=release GITLAB_TOKEN=dummy \
     bash "${FLUSH}" --miss-log "${miss}" >/dev/null \
     && grep -q 'enqueue' "${fake_src}/enqueue.args" \
     && grep -q 'factory-toolchain' "${fake_src}/enqueue.args" \
@@ -119,7 +131,8 @@ else
 fi
 
 rm -f "${fake_src}/enqueue.args"
-if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
+if FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 SOURCE_ROOT="${fake_src}" \
+    LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
     bash "${FLUSH}" --miss-log "${miss}" >/dev/null \
     && grep -q 'enqueue' "${fake_src}/enqueue.args" \
     && grep -q 'factory-toolchain' "${fake_src}/enqueue.args" \
@@ -131,7 +144,8 @@ else
 fi
 
 rm -f "${fake_src}/enqueue.args"
-if SOURCE_ROOT="${fake_src}" LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
+if FLUSH_NPM_PRIORITY_QUEUE_ALLOW=1 SOURCE_ROOT="${fake_src}" \
+    LIGHTWELL_BUILD_INTENT=scratch GITLAB_TOKEN=dummy \
     bash "${FLUSH}" --artifact-dir "${sidecar_dir}" >/dev/null \
     && grep -q 'dependency-closure' "${fake_src}/enqueue.args" \
     && grep -q -- '--dry-run' "${fake_src}/enqueue.args"; then
@@ -144,6 +158,18 @@ fi
 # Client wiring: npm / yarn classic / yarn berry / pnpm / bun + userconfig npmrc
 # shellcheck source=../scripts/lib/dual-registry-proxy.sh
 source "${PROXY_SH}"
+export DUAL_REGISTRY_PROXY=0
+if dual_registry_proxy_enabled; then
+    bad "proxy should be off when DUAL_REGISTRY_PROXY=0"
+else
+    ok "proxy off when DUAL_REGISTRY_PROXY=0"
+fi
+export DUAL_REGISTRY_PROXY=1
+if dual_registry_proxy_enabled; then
+    ok "proxy on when DUAL_REGISTRY_PROXY=1"
+else
+    bad "proxy should enable when DUAL_REGISTRY_PROXY=1"
+fi
 export DUAL_REGISTRY_PROXY_NPMRC="${tmp}/proxy.npmrc"
 export PROXY_PUBLIC_URL="http://127.0.0.1:4874"
 _export_npm_registry

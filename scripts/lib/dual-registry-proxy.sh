@@ -31,6 +31,7 @@ _dual_registry_proxy_js() {
 }
 
 dual_registry_proxy_enabled() {
+    # Default off (task/LKO pass "0"). Set DUAL_REGISTRY_PROXY=1 to prefer Lightwell.
     [[ "${DUAL_REGISTRY_PROXY:-0}" == "1" ]]
 }
 
